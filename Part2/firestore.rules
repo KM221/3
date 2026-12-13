@@ -1,0 +1,143 @@
+rules_version = '2';
+
+// CampusPass security rules. Paste into Firebase console > Firestore Database > Rules, then Publish.
+// The app is never trusted: every role check below runs on Google's servers.
+service cloud.firestore {
+  match /databases/{database}/documents {
+
+    function signedIn() { return request.auth != null; }
+    // The signed-in user's university record (users/{uid}), written only by the s-CPD office
+    function me() { return get(/databases/$(database)/documents/users/$(request.auth.uid)).data; }
+    function isAdmin() { return signedIn() && me().role == 'admin'; }
+    function isClubOf(clubId) { return signedIn() && me().role == 'club' && me().clubId == clubId; }
+    function changedFields() { return request.resource.data.diff(resource.data).affectedKeys(); }
+
+    // A-03: roles come from university records. Users read their own record but can never write one.
+    // The office can also list student accounts, to load their demo booking history.
+    match /users/{uid} {
+      allow read: if signedIn() && (request.auth.uid == uid || isAdmin());
+      allow write: if false;
+    }
+
+    match /events/{eventId} {
+      // Students see approved events only; clubs also see their own drafts and requests (C-01, C-03)
+      allow read: if signedIn()
+        && (resource.data.status == 'APPROVED' || isClubOf(resource.data.clubId) || isAdmin());
+
+      // C-02: a club creates a draft or a pending request for its own club, never an approved event
+      allow create: if isAdmin()
+        || (isClubOf(request.resource.data.clubId)
+            && request.resource.data.status in ['DRAFT', 'PENDING']
+            && request.resource.data.approvedAt == null
+            && request.resource.data.bookedCount == 0);
+
+      allow update: if isAdmin()
+        // A-01: only the office approves or rejects (done in the console, which is the admin)
+        // C-02: a club finishes or submits its own draft
+        || (isClubOf(resource.data.clubId)
+            && resource.data.status == 'DRAFT'
+            && request.resource.data.status in ['DRAFT', 'PENDING']
+            && request.resource.data.clubId == resource.data.clubId
+            && request.resource.data.approvedAt == null)
+        // C-04 and C-05: approved events are locked; the club may only open or close attendance
+        || (isClubOf(resource.data.clubId)
+            && resource.data.status == 'APPROVED'
+            && changedFields().hasOnly(['attendance']))
+        // A student's booking changes the place and waitlist counts in the same batch (see bookings).
+        // Places can never go below zero or over capacity, and change by at most one at a time.
+        || (signedIn()
+            && resource.data.status == 'APPROVED'
+            && changedFields().hasOnly(['bookedCount', 'waitlistCount', 'waitlist', 'offers'])
+            && request.resource.data.bookedCount >= 0
+            && request.resource.data.bookedCount <= resource.data.capacity
+            && request.resource.data.bookedCount - resource.data.bookedCount in [-1, 0, 1]
+            && request.resource.data.get('waitlist', []).size() - resource.data.get('waitlist', []).size()
+                 == request.resource.data.waitlistCount - resource.data.waitlistCount
+            && existsAfter(/databases/$(database)/documents/bookings/$(request.auth.uid + '_' + eventId)));
+
+      allow delete: if isAdmin();
+    }
+
+    // One document per student per event: "<uid>_<eventId>" (R2, S-03, S-04, S-12)
+    match /bookings/{bookingId} {
+      function eventAt(id) { return /databases/$(database)/documents/events/$(id); }
+      function before() { return get(eventAt(request.resource.data.eventId)).data; }
+      function after() { return getAfter(eventAt(request.resource.data.eventId)).data; }
+      function queue(e) { return e.get('waitlist', []); }
+      function offered(e) { return e.get('offers', []); }
+      function uid() { return request.auth.uid; }
+      function from() { return resource == null ? 'NONE' : resource.data.status; }
+      function to() { return request.resource.data.status; }
+      function slotNow() { return math.floor(request.time.toMillis() / 10000); }
+
+      // S-05, S-06, S-08: the code must be the club's code for its 10-second slot (or the slot before,
+      // for typed codes). Codes exist only while attendance was open, so a made-up, guessed or
+      // future code is refused. Codes from before closing still verify a check-in saved offline (S-07).
+      function validCheckIn() {
+        let d = request.resource.data;
+        let codes = get(/databases/$(database)/documents/eventKeys/$(d.eventId)).data.get('codes', {});
+        return d.checkInSlot is int
+          && d.checkInCode is string && d.checkInCode.size() == 6
+          && d.checkInSlot <= slotNow() + 1
+          && (codes.get(string(d.checkInSlot), '') == d.checkInCode
+              || codes.get(string(d.checkInSlot - 1), '') == d.checkInCode)
+          && request.resource.data.diff(resource.data).affectedKeys()
+               .hasOnly(['status', 'attendedAt', 'pointsStatus', 'checkInSlot', 'checkInCode']);
+      }
+
+      // Students read their own bookings; a club reads bookings for its own events (roster, C-06)
+      allow read: if signedIn()
+        && (resource.data.uid == request.auth.uid
+            || isAdmin()
+            || isClubOf(get(eventAt(resource.data.eventId)).data.clubId));
+
+      allow create, update: if isAdmin() || (signedIn()
+        && bookingId == uid() + '_' + request.resource.data.eventId
+        && request.resource.data.uid == uid()
+        && (resource == null || resource.data.eventId == request.resource.data.eventId)
+        && before().status == 'APPROVED'
+        // Students can never give themselves points back or change a reason set by the office (S-10)
+        && request.resource.data.get('pointsStatus', 'CREDITED') == 'CREDITED'
+        && request.resource.data.get('invalidReason', null) == null
+        && (
+          // S-03: book a free place; the event's place count rises by one in the same batch
+          (from() in ['NONE', 'CANCELLED'] && to() == 'BOOKED'
+            && after().bookedCount == before().bookedCount + 1)
+          // S-04: join the waitlist of a full event
+          || (from() in ['NONE', 'CANCELLED'] && to() == 'WAITLISTED'
+            && before().bookedCount >= before().capacity
+            && uid() in queue(after()) && !(uid() in queue(before())))
+          // S-04: accept a place offered from the waitlist (it was already held for this student)
+          || (from() == 'WAITLISTED' && to() == 'BOOKED'
+            && uid() in offered(before()) && !(uid() in offered(after()))
+            && after().bookedCount == before().bookedCount)
+          // Leave the waitlist or decline an offer
+          || (from() == 'WAITLISTED' && to() == 'CANCELLED'
+            && !(uid() in queue(after())) && !(uid() in offered(after())))
+          // Cancel: the place is freed, or handed to the first student on the waitlist
+          || (from() == 'BOOKED' && to() == 'CANCELLED'
+            && (after().bookedCount == before().bookedCount - 1
+                || (queue(before()).size() > 0 && queue(before())[0] in offered(after())
+                    && after().bookedCount == before().bookedCount)))
+          // Check-in: verified against the club's codes, and only once per booking (S-08)
+          || (from() == 'BOOKED' && to() == 'ATTENDED' && validCheckIn())
+        ));
+
+      allow delete: if isAdmin();
+    }
+
+    // The private part of an event: its check-in secret and codes. Students can never read it.
+    match /eventKeys/{eventId} {
+      allow read: if isAdmin() || (signedIn() && isClubOf(resource.data.clubId));
+      allow write: if isAdmin()
+        || (isClubOf(request.resource.data.clubId)
+            && (resource == null || resource.data.clubId == request.resource.data.clubId)
+            && getAfter(/databases/$(database)/documents/events/$(eventId)).data.clubId == request.resource.data.clubId);
+    }
+
+    // Everything else stays closed until that part of the backend is added.
+    match /{document=**} {
+      allow read, write: if false;
+    }
+  }
+}
